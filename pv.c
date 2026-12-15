@@ -107,7 +107,37 @@ pvwalk(uint64 va, uint64 *gpa, int *perm)
   /* HW3 Part 2: write this function; see HW3.md. */
   *gpa = 0;
   *perm = 0;
-  return -1;
+
+  if (pv.cr3 == 0){
+    *gpa = va;
+    *perm = PTE_W;
+    
+    return va < PV_MEM ? 0 : -1;
+  }
+
+  table = pv.cr3;
+  *perm = PTE_W | PTE_U;
+  for (level = 3; level >= 0; level--){
+    if (table >= PV_MEM)
+      return -1;
+
+    e = ((uint64*)pv.mem[table / PGSIZE])[(va >> (12 + 9 * level)) & 0x1FF];
+
+    if (!(e & PTE_P))
+      return -1;
+
+    *perm &= e;
+    if ((level == 2 || level == 1) && (e & PTE_PS)){
+      size = 1ULL << (12 + 9 * level);
+      *gpa = (e & ~(size - 1)) | (va & (size - 1));
+      return *gpa < PV_MEM ? 0 : -1;
+    }
+    table = PTE_ADDR(e);
+  }
+
+  *gpa = table | (va & (PGSIZE - 1));
+
+  return *gpa < PV_MEM ? 0 : -1;
 }
 
 // Copy n bytes between buf and guest-virtual address va: into the
@@ -168,7 +198,17 @@ pvfill(uint64 va, uint64 err)
   pte_t *pte;
 
   /* HW3 Part 2: write this function; see HW3.md. */
-  return -1;
+  if (va >= KERNBASE) return -1;
+  else if (pvwalk(va, &gpa, &perm) < 0) return -1;
+  else if (pv.user && !(perm & PTE_U)) return -1;
+  else if ((err & 2) && !(perm & PTE_W)) return -1;
+  else if ((pte = walkpml4(pv.shadow[pv.user], (void*)va, 1, 0)) == 0) return -1;
+
+  *pte = V2P(pv.mem[gpa / PGSIZE]) | PTE_P | PTE_U;
+  if(perm & PTE_W)
+    *pte |= PTE_W;
+  pv.nfill++;
+  return 0;
 }
 
 // The guest's virtual RFLAGS.IF.
@@ -191,7 +231,48 @@ pvtrap(int vec, int haserr, uint64 err)
   int n;
 
   /* HW3 Part 4: write this function; see HW3.md. */
-  return -1;
+  if (pv.idt == 0)
+    return -1;
+  if (pvcopy(pv.idt + vec * sizeof(g), &g, sizeof(g), 0) < 0)
+    return -1;
+  if (!g.p)
+    return -1;
+
+  rip = g.off_15_0 | ((uint64)g.off_31_16 << 16) | ((uint64)g.off_63_32 << 32);
+
+  if (rip >= KERNBASE)
+    return -1;
+
+  if (pv.user) rsp = pv.kstack;
+  else rsp = pv.tf.rsp;
+
+  rsp = rsp & ~0xFULL;
+
+  n = 0;
+  if (haserr)
+    f[n++] = err;
+
+  f[n++] = pv.tf.rip;
+  f[n++] = pv.user ? (SEG_UCODE << 3) | DPL_USER : SEG_KCODE << 3;
+  f[n++] = (pv.tf.rflags & ~FL_IF) | (pvif() ? FL_IF : 0);
+  f[n++] = pv.tf.rsp;
+  f[n++] = pv.user ? (SEG_UDATA << 3) | DPL_USER : SEG_KDATA << 3;
+
+  rsp -= n * sizeof(uint64);
+
+  if(pvcopy(rsp, f, n * sizeof(uint64), 1) < 0)
+    return -1;
+
+  pv.tf.rsp = rsp;
+  pv.tf.rip = rip;
+  pv.user = 0;
+
+  if (g.type == STS_IG64 && pv.vcpu)
+    pv.vcpu->vif = 0;
+
+  pv.ntrap++;
+  
+  return 0;
 }
 
 // HC_IRET: return from a trap, as IRETQ would. The guest's stack holds
@@ -202,7 +283,23 @@ pviret(void)
   uint64 f[6];
 
   /* HW3 Part 4: write this function; see HW3.md. */
-  return -1;
+  if (pvcopy(pv.tf.rsp, f, sizeof(f), 0) < 0)
+    return -1;
+
+  if (f[1] >= KERNBASE)
+    return -1;
+
+  pv.tf.rax = f[0];
+  pv.tf.rip = f[1];
+  pv.tf.rsp = f[4];
+  pv.user = (f[2] & 3) == DPL_USER;
+
+  if (pv.vcpu)
+    pv.vcpu->vif = (f[3] & FL_IF) != 0;
+
+  pv.tf.rflags = (f[3] & FL_GUEST) | FL_IF;
+
+  return 0;
 }
 
 // Deliver the highest pending interrupt, if the guest has interrupts
@@ -214,6 +311,25 @@ pvintr(void)
   int irq;
 
   /* HW3 Part 4: write this function; see HW3.md. */
+  acquire(&pvlock);
+
+  irq = -1;
+  if(pvif() && pv.pending){
+    for(irq = 31; irq >= 0; irq--)
+      if(pv.pending & (1U << irq)){
+        pv.pending &= ~(1U << irq);
+        break;
+      }
+  }
+
+  if (pv.vcpu)
+    pv.vcpu->pending = pv.pending != 0;
+
+  release(&pvlock);
+
+  if (irq >= 0)
+    return pvtrap(T_IRQ0 + irq, 0, 0);
+
   return 0;
 }
 

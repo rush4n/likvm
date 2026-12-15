@@ -44,4 +44,10 @@ trapret:
   popq %r14
   popq %r15
   addq $16, %rsp  # trapno and errcode
-  iretq
+  #ifdef PARAVIRT
+  pushq %rax
+  movq $HC_IRET, %rax
+  int $T_HCALL
+  #else
+    iretq
+  #endif
